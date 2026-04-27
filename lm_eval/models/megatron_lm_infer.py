@@ -234,121 +234,6 @@ def _encode_pair_causal(
     return context_enc, continuation_enc
 
 
-def _score_full_tokens(engine, controller, full_ids: List[int]) -> List[float]:
-    """One prefill-only forward; returns ``len(full_ids)-1`` log-probs (float)."""
-    M = _get_infer_mod()
-    if len(full_ids) < 2:
-        return []
-    rid = engine.get_new_request_id()
-    detok = controller._detokenize(full_ids)
-    sp = M.SamplingParams(
-        num_tokens_to_generate=0,
-        return_log_probs=True,
-        top_k=0,
-        top_p=0.0,
-        temperature=1.0,
-    )
-    req = M.InferenceRequest(
-        request_id=rid,
-        prompt=detok,
-        prompt_tokens=full_ids,
-        sampling_params=sp,
-    )
-    with M.LOCK:
-        M.send_do_generate()
-        out = engine.generate(inference_requests=[req])[0]
-    assert out.prompt_log_probs is not None
-    return list(out.prompt_log_probs)
-
-
-def _truncate_encoded_pair(
-    max_len: int, context_enc: List[int], continuation_enc: List[int]
-) -> Tuple[List[int], List[int]]:
-    """Keep the last ``max_len`` tokens of ``context_enc + continuation_enc`` (lm_eval semantics)."""
-    full_len = len(context_enc) + len(continuation_enc)
-    if full_len <= max_len:
-        return context_enc, continuation_enc
-    inp = (context_enc + continuation_enc)[-max_len:]
-    ctxlen = len(context_enc) - max(0, full_len - max_len)
-    return inp[:ctxlen], inp[ctxlen:]
-
-
-def _continuation_from_ids(
-    engine, controller, context_enc: List[int], continuation_enc: List[int]
-) -> Tuple[float, bool]:
-    """Score a continuation given pre-tokenized context / continuation (after optional truncation)."""
-    M = _get_infer_mod()
-    if not continuation_enc:
-        return 0.0, True
-    full_ids = context_enc + continuation_enc
-    logps = _score_full_tokens(engine, controller, full_ids)
-    c = len(context_enc)
-    slice_lp = logps[c - 1 : len(full_ids) - 1]
-    total = float(sum(slice_lp))
-
-    spg = M.SamplingParams(
-        top_k=1,
-        top_p=0.0,
-        temperature=1.0,
-        num_tokens_to_generate=len(continuation_enc),
-        return_log_probs=False,
-    )
-    setattr(spg, "no_early_termination", True)
-    rid_g = engine.get_new_request_id()
-    greq = M.InferenceRequest(
-        request_id=rid_g,
-        prompt=controller._detokenize(context_enc),
-        prompt_tokens=context_enc,
-        sampling_params=spg,
-    )
-    with M.LOCK:
-        M.send_do_generate()
-        gout = engine.generate(inference_requests=[greq])[0]
-    gen_list = gout.generated_tokens.tolist()
-    is_greedy = gen_list == continuation_enc
-    return total, is_greedy
-
-
-def _continuation_logprob_and_greedy(
-    engine,
-    controller,
-    context: str,
-    continuation: str,
-    max_seq_len: int | None = None,
-) -> Tuple[float, bool]:
-    context_enc, continuation_enc = _encode_pair_causal(controller, context, continuation)
-    if max_seq_len is not None:
-        context_enc, continuation_enc = _truncate_encoded_pair(
-            max_seq_len, context_enc, continuation_enc
-        )
-    return _continuation_from_ids(engine, controller, context_enc, continuation_enc)
-
-
-def _loglikelihood_rolling_one(
-    engine, controller, string: str, max_seq_len: int
-) -> float:
-    toks = controller.tokenize_prompt(string, add_BOS=False)
-    prefix = _prefix_token_id(controller.tokenizer)
-    gen = map(
-        make_disjoint_window,
-        get_rolling_token_windows(
-            token_list=toks,
-            prefix_token=prefix,
-            max_seq_len=max_seq_len,
-            context_len=1,
-        ),
-    )
-    total = 0.0
-    for ctx_ids, pred_ids in gen:
-        if not pred_ids:
-            continue
-        full = ctx_ids + pred_ids
-        logps = _score_full_tokens(engine, controller, full)
-        take = logps[-len(pred_ids) :]
-        total += float(sum(take))
-    return total
-
-
 def _trim_until(text: str, until: List[str]) -> str:
     if not until:
         return text
@@ -693,6 +578,7 @@ class MegatronLMInferEval(LM):
             assert len(models) == 1, f"Expected 1 model, got {len(models)}"
             model = models[0]
             model.eval()
+            self.model = model
 
             self._engine = _get_inference_engine(args, model)
             self._controller = self._engine.text_generation_controller
@@ -832,6 +718,50 @@ class MegatronLMInferEval(LM):
         """Detokenize via the controller (same as eval server)."""
         return self._controller._detokenize(tokens)
 
+    def _model_forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Batched model forward (aligned with ``megatron_lm.MegatronLMEval``).
+
+        Uses causal + padding attention masks. Loglikelihood batches use **right** padding
+        (valid tokens on the left, padding on the right).
+        """
+        batch_size, seq_len = input_ids.shape
+
+        causal_mask = torch.ones(
+            (batch_size, 1, seq_len, seq_len), dtype=torch.bool, device=input_ids.device
+        ).triu(diagonal=1)
+
+        if attention_mask is not None and attention_mask.dim() == 2:
+            if position_ids is None:
+                position_ids = torch.arange(
+                    seq_len, dtype=torch.long, device=input_ids.device
+                )
+                position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
+
+            padding_mask = (1 - attention_mask).unsqueeze(1).unsqueeze(2).bool()
+            attention_mask = causal_mask | padding_mask
+        else:
+            if position_ids is None:
+                position_ids = torch.arange(
+                    seq_len, dtype=torch.long, device=input_ids.device
+                )
+                position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
+            attention_mask = causal_mask
+
+        with torch.inference_mode():
+            output = self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+            )
+
+        return output
+
     def _distribute_requests(self, requests: list) -> tuple[list, list[int]]:
         """
         Distribute requests across ranks for Data Parallelism.
@@ -870,27 +800,46 @@ class MegatronLMInferEval(LM):
         return local_results
 
     def loglikelihood(self, requests: list[Instance]) -> list[tuple[float, bool]]:
-        """Compute log-likelihood using ``StaticInferenceEngine`` (``gpt_openai_eval_server`` semantics)."""
-        pairs = [req.args for req in requests]
-        return self._loglikelihood_pairs(pairs, disable_tqdm=False)
+        """Batched log-likelihood (same pattern as ``megatron_lm.MegatronLMEval``)."""
+        new_reqs = []
+        for context, continuation in [req.args for req in requests]:
+            if context == "":
+                continuation_enc = self.tok_encode(
+                    continuation, add_special_tokens=False
+                )
+                if (
+                    len(continuation_enc) > 0
+                    and continuation_enc[0] == self.prefix_token_id
+                ):
+                    context_enc = continuation_enc[:1]
+                    continuation_enc = continuation_enc[1:]
+                else:
+                    context_enc = [self.prefix_token_id]
+            else:
+                context_enc, continuation_enc = _encode_pair_causal(
+                    self._controller, context, continuation
+                )
+            new_reqs.append(((context, continuation), context_enc, continuation_enc))
 
-    def _loglikelihood_pairs(
+        return self._loglikelihood_tokens(new_reqs)
+
+    def _loglikelihood_tokens(
         self,
-        pairs: list[tuple[str, str]],
-        disable_tqdm: bool,
+        requests: list[tuple],
+        disable_tqdm: bool = False,
     ) -> list[tuple[float, bool]]:
-        """Score ``(context, continuation)`` strings via mcore engine (per-request, server-aligned)."""
-        local_requests, sizes = self._distribute_requests(pairs)
+        """Batched token log-likelihood. Sequences are **right-padded** (real tokens left)."""
+        local_requests, sizes = self._distribute_requests(requests)
 
-        res: list[tuple[float, bool]] = []
+        res = []
 
-        def _collate(item: tuple[str, str]) -> tuple:
-            ctx, cont = item
-            toks = self._controller.tokenize_prompt(ctx + cont, add_BOS=False)
-            return (-len(toks), tuple(toks))
+        def _collate(x):
+            toks = x[1] + x[2]
+            return -len(toks), tuple(toks)
 
         re_ord = Collator(local_requests, sort_fn=_collate)
-        chunks = re_ord.get_batched(n=self.batch_size, batch_fn=None)
+        batch_n = self.batch_size if self.batch_size != "auto" else 1
+        chunks = re_ord.get_batched(n=batch_n, batch_fn=None)
 
         pbar = tqdm(
             total=len(local_requests),
@@ -899,20 +848,66 @@ class MegatronLMInferEval(LM):
         )
 
         for chunk in chunks:
-            for context, continuation in chunk:
-                answer = _continuation_logprob_and_greedy(
-                    self._engine,
-                    self._controller,
-                    context,
-                    continuation,
-                    max_seq_len=self.max_length,
+            inps = []
+            ctxlens = []
+            contlens = []
+
+            for _, context_enc, continuation_enc in chunk:
+                inp = (context_enc + continuation_enc)[-(self.max_length) :]
+                ctxlen = len(context_enc) - max(
+                    0,
+                    len(context_enc) + len(continuation_enc) - self.max_length,
                 )
+                ctxlens.append(ctxlen)
+                contlens.append(len(continuation_enc))
+                inps.append(inp)
+
+            max_len = max(len(inp) for inp in inps)
+            padded_inps = []
+            attention_mask_list = []
+            for inp in inps:
+                pad_len = max_len - len(inp)
+                padded = inp + [self.eot_token_id] * pad_len
+                padded_inps.append(padded)
+                attention_mask_list.append([1] * len(inp) + [0] * pad_len)
+
+            input_ids = torch.tensor(padded_inps, dtype=torch.long, device=self.device)
+            attention_mask = torch.tensor(
+                attention_mask_list, dtype=torch.long, device=self.device
+            )
+
+            logits = self._model_forward(input_ids, attention_mask=attention_mask)
+            log_probs = torch.nn.functional.log_softmax(logits.float(), dim=-1)
+
+            for i, (ctxlen, contlen) in enumerate(zip(ctxlens, contlens, strict=True)):
+                cont_log_probs = []
+                greedy_tokens = []
+
+                # Real tokens start at index 0 (right-padded batch).
+                start_idx = ctxlen - 1
+                end_idx = ctxlen + contlen - 1
+
+                for j in range(start_idx, end_idx):
+                    next_token = input_ids[i, j + 1].item()
+                    cont_log_probs.append(log_probs[i, j, next_token].item())
+                    greedy_tokens.append(torch.argmax(log_probs[i, j]).item())
+
+                logprob = sum(cont_log_probs)
+
+                actual_tokens = input_ids[i, start_idx + 1 : end_idx + 1].cpu().tolist()
+                is_greedy = greedy_tokens == actual_tokens
+
+                answer = (logprob, is_greedy)
                 res.append(answer)
-                cache_key = (context, continuation)
-                self.cache_hook.add_partial("loglikelihood", cache_key, answer)
+
+                cache_key = chunk[i][0]
+                if cache_key is not None:
+                    self.cache_hook.add_partial("loglikelihood", cache_key, answer)
+
                 pbar.update(1)
 
         pbar.close()
+
         local_results = re_ord.get_original(res)
         return self._gather_results(local_results, sizes)
 
@@ -921,25 +916,38 @@ class MegatronLMInferEval(LM):
         requests: list[Instance],
         disable_tqdm: bool = False,
     ) -> list[float]:
-        """Rolling log-likelihood via engine prefill log-probs (same windowing as lm_eval)."""
+        """Rolling log-likelihood (batched sub-windows via ``_loglikelihood_tokens``)."""
         local_requests, sizes = self._distribute_requests(
             [req.args for req in requests]
         )
 
-        loglikelihoods: list[float] = []
+        loglikelihoods = []
 
         for (string,) in tqdm(
             local_requests,
             disable=disable_tqdm or (self._global_rank != 0),
             desc="Running loglikelihood_rolling requests",
         ):
-            string_nll = _loglikelihood_rolling_one(
-                self._engine,
-                self._controller,
-                string,
-                self.max_length - 1,
+            rolling_token_windows = list(
+                map(
+                    make_disjoint_window,
+                    get_rolling_token_windows(
+                        token_list=self.tok_encode(string),
+                        prefix_token=self.eot_token_id,
+                        max_seq_len=self.max_length - 1,
+                        context_len=1,
+                    ),
+                )
             )
+
+            rolling_token_windows = [(None,) + x for x in rolling_token_windows]
+            string_nll = self._loglikelihood_tokens(
+                rolling_token_windows, disable_tqdm=True
+            )
+            string_nll = [x[0] for x in string_nll]
+            string_nll = sum(string_nll)
             loglikelihoods.append(string_nll)
+
             self.cache_hook.add_partial("loglikelihood_rolling", (string,), string_nll)
 
         return self._gather_results(loglikelihoods, sizes)
